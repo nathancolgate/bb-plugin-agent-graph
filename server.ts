@@ -9,8 +9,8 @@
 // generic "tool" node instead of breaking the graph.
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { normalizeTurns, type Row } from "./timeline";
-import { GRAPH_CHANGED, type GraphChangedPayload } from "./shared";
+import { normalizeTurns, type Row } from "./timeline.ts";
+import { GRAPH_CHANGED, type GraphChangedPayload } from "./shared.ts";
 
 const nodeKindSchema = z.enum([
   "root",
@@ -40,6 +40,7 @@ const graphNodeSchema = z.object({
   sublabel: z.string().nullable(),
   status: nodeStatusSchema,
   threadId: z.string().nullable(),
+  openThreadOnSelect: z.boolean().optional(),
   startedAt: z.number().nullable(),
   completedAt: z.number().nullable(),
   input: z.string().nullable(),
@@ -82,6 +83,36 @@ type ThreadDto = {
   environmentBranchName?: string | null;
   runtime?: { displayStatus?: string } | null;
 };
+
+const workflowStatus = z.enum(["queued", "running", "succeeded", "failed", "cancelled"]);
+const graphStatusForWorkflow = {
+  queued: "queued",
+  running: "running",
+  succeeded: "done",
+  failed: "error",
+  cancelled: "interrupted",
+} satisfies Record<z.infer<typeof workflowStatus>, NodeStatus>;
+const workflowCall = z.object({
+  id: z.string(),
+  label: z.string(),
+  status: workflowStatus,
+  childThreadId: z.string().nullable(),
+  startedAt: z.number().nullable(),
+  finishedAt: z.number().nullable(),
+});
+const activeRun = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  currentPhase: z.string().nullable(),
+  status: workflowStatus,
+  startedAt: z.number().nullable(),
+  finishedAt: z.number().nullable(),
+  phases: z.array(z.object({ title: z.string(), calls: z.array(workflowCall) })),
+  unphasedCalls: z.array(workflowCall),
+});
+const activeRunsResponse = z.object({ runs: z.array(activeRun) });
+type ActiveRun = z.infer<typeof activeRun>;
 
 const TEXT_CAP = 1500;
 const LABEL_CAP = 80;
@@ -211,7 +242,11 @@ class GraphBuilder {
   truncated = false;
 
   /** Newest work rows kept per turn or subagent; older ones fold into "+N". */
-  constructor(private readonly workLimit = MAX_WORK_PER_TURN) {}
+  private readonly workLimit: number;
+
+  constructor(workLimit = MAX_WORK_PER_TURN) {
+    this.workLimit = workLimit;
+  }
 
   add(node: Omit<GraphNode, "meta"> & { meta?: Record<string, string> }) {
     if (this.nodes.length >= MAX_NODES) {
@@ -220,6 +255,43 @@ class GraphBuilder {
     }
     this.nodes.push({ meta: {}, ...node });
     return true;
+  }
+
+  addWorkflowRun(run: ActiveRun, originId: string) {
+    const id = `${originId}:workflow:${run.id}`;
+    const added = this.add({
+      id,
+      parentId: originId,
+      kind: "workflow",
+      threadId: originId,
+      label: run.name,
+      sublabel: run.currentPhase,
+      status: graphStatusForWorkflow[run.status],
+      startedAt: run.startedAt,
+      completedAt: run.finishedAt,
+      input: clip(run.description, TEXT_CAP),
+      output: null,
+    });
+    if (!added) return;
+    for (const phase of [...run.phases, { title: null, calls: run.unphasedCalls }]) {
+      for (const call of phase.calls) {
+        const addedCall = this.add({
+          id: `${id}:call:${call.id}`,
+          parentId: id,
+          kind: "agent",
+          threadId: call.childThreadId,
+          openThreadOnSelect: call.childThreadId !== null,
+          label: call.label,
+          sublabel: phase.title,
+          status: graphStatusForWorkflow[call.status],
+          startedAt: call.startedAt,
+          completedAt: call.finishedAt,
+          input: null,
+          output: null,
+        });
+        if (!addedCall) return;
+      }
+    }
   }
 
   /** Map work rows (tool calls, subagents, workflows) under `parentId`. */
@@ -601,6 +673,7 @@ export default async function plugin(bb: BbPluginApi) {
     byParent: Map<string, ThreadDto[]>,
     parentIdFor: (thread: ThreadDto) => string | null,
     turns: number,
+    activeRuns: ActiveRun[] = [],
   ) {
     const ordered: ThreadDto[] = [];
     const visit = (thread: ThreadDto, depth: number) => {
@@ -619,6 +692,9 @@ export default async function plugin(bb: BbPluginApi) {
           ? thread.parentThreadId
           : parentIdFor(thread);
       if (!builder.add(threadNode(thread, parentId))) return;
+      if (parentId === null) {
+        for (const run of activeRuns) builder.addWorkflowRun(run, thread.id);
+      }
       builder.addTurns(
         rows[index]!,
         thread.id,
@@ -723,9 +799,29 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  // Workflows owns hidden root threads, so listing descendants cannot find its workers.
+  async function activeRunsForThread(threadId: string): Promise<ActiveRun[]> {
+    try {
+      const { runs } = await bb.sdk.plugins.callRpc({
+        pluginId: "workflows",
+        method: "workflowActiveRuns",
+        input: { threadId },
+        outputSchema: activeRunsResponse,
+      });
+      return runs;
+    } catch {
+      // Workflows is optional and older installations may lack this RPC.
+      return [];
+    }
+  }
+
   async function buildThread(threadId: string): Promise<Graph> {
     const builder = new GraphBuilder();
-    const root = (await bb.sdk.threads.get({ threadId })) as unknown as ThreadDto;
+    const [thread, activeRuns] = await Promise.all([
+      bb.sdk.threads.get({ threadId }),
+      activeRunsForThread(threadId),
+    ]);
+    const root = thread as unknown as ThreadDto;
     const byParent = new Map<string, ThreadDto[]>();
     // Walk descendants breadth-first, a few levels deep.
     let frontier = [root.id];
@@ -752,6 +848,7 @@ export default async function plugin(bb: BbPluginApi) {
       byParent,
       () => null, // the focused thread is the root
       Math.max(1, config.threadTurns),
+      activeRuns,
     );
     return {
       nodes: builder.nodes,

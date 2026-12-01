@@ -263,6 +263,8 @@ function NodeCard({
   const { node, childCount, collapsed, hidden } = item;
   const byType = colorMode === "type" && node.kind !== "root" && node.kind !== "more";
   const color = byType ? categoryColor(categoryOf(node)) : statusColor(node.status);
+  const openOnSelect = node.openThreadOnSelect ? onOpen : null;
+  const select = openOnSelect ?? onSelect;
   const hiddenActive = (hidden.running ?? 0) + (hidden.waiting ?? 0);
   return (
     <div
@@ -281,15 +283,17 @@ function NodeCard({
         title={
           node.kind === "more"
             ? "Click to show"
-            : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${onOpen ? " · double-click to open chat" : ""}`
+            : openOnSelect
+              ? `Open worker thread · ${node.label}`
+              : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${onOpen ? " · double-click to open chat" : ""}`
         }
         onPointerDown={(event) => event.stopPropagation()}
-        onClick={onSelect}
-        onDoubleClick={onOpen ?? undefined}
+        onClick={select}
+        onDoubleClick={openOnSelect ? undefined : onOpen ?? undefined}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            onSelect();
+            select();
           }
         }}
         className={cn(
