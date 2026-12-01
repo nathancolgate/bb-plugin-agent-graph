@@ -57,6 +57,7 @@ const KIND_ICON: Record<NodeKind, IconName> = {
   tool: "ToolCase",
   subagent: "Bot",
   workflow: "Workflow",
+  phase: "Folder",
   agent: "Bot",
   more: "MoreHorizontal",
 };
@@ -68,6 +69,7 @@ const KIND_LABEL: Record<NodeKind, string> = {
   tool: "Tool call",
   subagent: "Subagent",
   workflow: "Workflow",
+  phase: "Phase",
   agent: "Workflow agent",
   more: "Hidden",
 };
@@ -119,6 +121,8 @@ const WEB_TOOLS = new Set(["WebFetch", "WebSearch"]);
 
 function categoryOf(node: GraphNode): Category {
   switch (node.kind) {
+    case "phase":
+      return "workflow";
     case "project":
     case "thread":
     case "turn":
@@ -266,7 +270,11 @@ function NodeCard({
   const targetThreadId = node.threadId;
   const open = targetThreadId && onOpen ? () => onOpen(targetThreadId) : undefined;
   const openOnSelect = node.openThreadOnSelect ? open : undefined;
-  const select = openOnSelect ?? onSelect;
+  const phaseHeader = node.kind === "phase" && childCount > 0;
+  const select = phaseHeader ? onToggle : openOnSelect ?? onSelect;
+  const accessibleStatus = node.kind === "phase"
+    ? `${node.sublabel}, ${STATUS_LABEL[node.status]}`
+    : STATUS_LABEL[node.status];
   const hiddenActive = (hidden.running ?? 0) + (hidden.waiting ?? 0);
   return (
     <div
@@ -280,14 +288,17 @@ function NodeCard({
       <div
         role="button"
         tabIndex={0}
-        aria-pressed={selected}
-        aria-label={`${KIND_LABEL[node.kind]}: ${node.label}, ${STATUS_LABEL[node.status]}`}
+        aria-pressed={phaseHeader ? undefined : selected}
+        aria-expanded={phaseHeader ? !collapsed : undefined}
+        aria-label={`${KIND_LABEL[node.kind]}: ${node.label}, ${accessibleStatus}`}
         title={
-          node.kind === "more"
-            ? "Click to show"
-            : openOnSelect
-              ? `Open worker thread · ${node.label}`
-              : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${open ? " · double-click to open chat" : ""}`
+          phaseHeader
+            ? `${collapsed ? "Expand" : "Collapse"} ${node.label}`
+            : node.kind === "more"
+              ? "Click to show"
+              : openOnSelect
+                ? `Open worker thread · ${node.label}`
+                : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${open ? " · double-click to open chat" : ""}`
         }
         onPointerDown={(event) => event.stopPropagation()}
         onClick={select}
@@ -341,7 +352,9 @@ function NodeCard({
             {node.sublabel ?? KIND_LABEL[node.kind]}
           </span>
         </span>
-        {childCount > 0 ? (
+        {phaseHeader ? (
+          <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} className="size-4 shrink-0" />
+        ) : childCount > 0 ? (
           <button
             type="button"
             onPointerDown={(event) => event.stopPropagation()}

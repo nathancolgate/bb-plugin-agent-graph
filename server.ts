@@ -20,6 +20,7 @@ const nodeKindSchema = z.enum([
   "tool",
   "subagent",
   "workflow",
+  "phase",
   "agent",
   "more",
 ]);
@@ -113,6 +114,15 @@ const activeRun = z.object({
 });
 const activeRunsResponse = z.object({ runs: z.array(activeRun) });
 type ActiveRun = z.infer<typeof activeRun>;
+
+function phaseStatus(calls: ActiveRun["unphasedCalls"], current: boolean): NodeStatus {
+  const states = new Set(calls.map(call => call.status));
+  if (states.has("failed")) return "error";
+  if (current || states.has("running")) return "running";
+  if (states.has("queued")) return "queued";
+  if (states.has("cancelled")) return "interrupted";
+  return calls.length ? "done" : "idle";
+}
 
 const TEXT_CAP = 1500;
 const LABEL_CAP = 80;
@@ -273,11 +283,38 @@ class GraphBuilder {
       output: null,
     });
     if (!added) return;
+    const seenCalls = new Set<string>();
     for (const phase of [...run.phases, { title: null, calls: run.unphasedCalls }]) {
-      for (const call of phase.calls) {
+      const calls = phase.calls.filter(call => {
+        if (seenCalls.has(call.id)) return false;
+        seenCalls.add(call.id);
+        return true;
+      });
+      let parentId = id;
+      if (phase.title !== null) {
+        parentId = `${id}:phase:${JSON.stringify(phase.title)}`;
+        const completed = calls.filter(
+          call => call.status !== "running" && call.status !== "queued",
+        ).length;
+        const addedPhase = this.add({
+          id: parentId,
+          parentId: id,
+          kind: "phase",
+          label: phase.title,
+          sublabel: calls.length ? `${completed}/${calls.length}` : "not started",
+          status: phaseStatus(calls, run.currentPhase === phase.title),
+          threadId: null,
+          startedAt: null,
+          completedAt: null,
+          input: null,
+          output: null,
+        });
+        if (!addedPhase) return;
+      }
+      for (const call of calls) {
         const addedCall = this.add({
           id: `${id}:call:${call.id}`,
-          parentId: id,
+          parentId,
           kind: "agent",
           threadId: call.childThreadId,
           openThreadOnSelect: call.childThreadId !== null,

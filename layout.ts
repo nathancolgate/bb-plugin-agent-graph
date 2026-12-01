@@ -67,7 +67,9 @@ export function defaultCollapsed(
   siblings: GraphNode[],
   childCount: number,
 ): boolean {
-  if (childCount === 0 || isActive(node.status)) return false;
+  if (childCount === 0) return false;
+  if (node.kind === "phase") return node.status !== "running" && node.status !== "error";
+  if (isActive(node.status)) return false;
   if (node.kind === "turn") {
     const turns = siblings.filter((sibling) => sibling.kind === "turn");
     return turns.at(-1)?.id !== node.id;

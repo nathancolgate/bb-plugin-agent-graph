@@ -71,3 +71,22 @@ test("active-only keeps running work and its ancestors", () => {
   ]);
   assert.deepEqual(kept.map((n) => n.id), ["root", "busy", "tool"]);
 });
+
+test("phase defaults follow activity and explicit choices survive refreshed nodes", () => {
+  const phase = node("run:phase:Review", "run", { kind: "phase" });
+  const run = node("run", null, { kind: "workflow", status: "running" });
+  const worker = node("call", phase.id, { kind: "agent" });
+  const visible = (status: GraphNode["status"], overrides = new Map<string, boolean>()) =>
+    layoutGraph([run, { ...phase, status }, worker], overrides).nodes.some(item => item.node.id === worker.id);
+
+  assert.equal(visible("done"), false);
+  assert.equal(visible("interrupted"), false);
+  assert.equal(visible("queued"), false);
+  assert.equal(visible("running"), true);
+  assert.equal(visible("error"), true);
+  const overrides = new Map([[phase.id, false]]);
+  assert.equal(visible("done", overrides), true);
+  overrides.set(phase.id, true);
+  assert.equal(visible("running", overrides), false);
+  assert.equal(visible("error", overrides), false);
+});

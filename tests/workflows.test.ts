@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import plugin, { type Graph } from "../server.ts";
+import plugin, { type Graph, type GraphNode } from "../server.ts";
 
 test("both graph scopes follow active workflow calls while the origin is idle", async (t) => {
   const parent = makeThreadResponse({ id: "thr_parent", status: "idle", updatedAt: 900 });
@@ -18,7 +18,16 @@ test("both graph scopes follow active workflow calls while the origin is idle", 
   const run = {
     id: "run_1", name: "Review workflow", status: "running", currentPhase: "Inspect",
     description: "Inspect and review", startedAt: 90, finishedAt: null,
-    phases: [{ title: "Inspect", calls: [working] }], unphasedCalls: [queued],
+    phases: [
+      { title: "Review", calls: [
+        { ...working, id: "approved", status: "succeeded" },
+        { ...working, id: "cancelled", status: "cancelled" },
+      ] },
+      { title: "Revise", calls: [{ ...working, id: "failed", status: "failed" }] },
+      { title: "Inspect", calls: [working] },
+      { title: "Publish", calls: [] },
+    ],
+    unphasedCalls: [queued, working], // A repeated call keeps its phase membership.
   };
   let runs = [run];
   const lookups: string[] = [];
@@ -56,35 +65,56 @@ test("both graph scopes follow active workflow calls while the origin is idle", 
   assert.ok(workflow, "expected the active workflow under the idle origin");
   assert.equal(workflow.parentId, origin.id);
   assert.equal(workflow.status, "running");
-  const calls = first.filter(node => node.parentId === workflow.id);
-  assert.deepEqual(calls.map(node => [node.kind, node.label, node.status, node.threadId]), [
-    ["agent", "Inspect", "running", "thr_worker"],
-    ["agent", "Review", "queued", null],
+  const children = (nodes: GraphNode[], id: string) => nodes.filter(node => node.parentId === id);
+  const groups = children(first, workflow.id);
+  assert.deepEqual(groups.map(node => [node.kind, node.label, node.sublabel, node.status]), [
+    ["phase", "Review", "2/2", "interrupted"],
+    ["phase", "Revise", "1/1", "error"],
+    ["phase", "Inspect", "0/1", "running"],
+    ["phase", "Publish", "not started", "idle"],
+    ["agent", "Review", null, "queued"],
   ]);
-
-  assert.equal(calls[0]!.openThreadOnSelect, true);
-  assert.equal(calls[1]!.openThreadOnSelect, false);
+  const callId = (id: string) => `${workflow.id}:call:${id}`;
+  assert.deepEqual(
+    groups.map(group => children(first, group.id).map(node => node.id)),
+    [[callId("approved"), callId("cancelled")], [callId("failed")], [callId("call_1")], [], []],
+  );
+  const inspector = children(first, groups[2]!.id)[0]!;
+  assert.equal(inspector.threadId, working.childThreadId);
+  assert.equal(inspector.openThreadOnSelect, true);
+  const unphased = groups[4]!;
+  assert.equal(unphased.threadId, null);
+  assert.equal(unphased.openThreadOnSelect, false);
+  const workflowNodes = (nodes: GraphNode[]) => nodes.filter(node =>
+    node.kind === "workflow" || node.kind === "phase" || node.kind === "agent");
 
   lookups.length = 0;
   const overview = await snapshot(null);
   assert.equal(overview.find(node => node.id === origin.id)?.parentId, parent.id);
-  assert.deepEqual(
-    overview.filter(node => node.kind === "workflow" || node.kind === "agent"),
-    [workflow, ...calls],
-  );
+  assert.deepEqual(workflowNodes(overview), workflowNodes(first));
   assert.deepEqual(lookups.sort(), [origin.id, parent.id].sort());
 
   working.status = "succeeded";
   queued.status = "running";
   queued.childThreadId = "thr_reviewer";
   const updated = await snapshot();
-  assert.equal(updated.find(node => node.id === calls[0]!.id)?.status, "done");
-  const reviewer = updated.find(node => node.id === calls[1]!.id);
+  assert.equal(updated.find(node => node.id === inspector.id)?.status, "done");
+  const currentPhase = updated.find(node => node.id === groups[2]!.id);
+  assert.equal(currentPhase?.status, "running"); // Current even after its only call finishes.
+  assert.equal(currentPhase.sublabel, "1/1");
+  const reviewer = updated.find(node => node.id === unphased.id);
   assert.equal(reviewer?.status, "running");
   assert.equal(reviewer.threadId, "thr_reviewer");
   assert.equal(reviewer.openThreadOnSelect, true);
 
   assert.deepEqual((await snapshot(null)).find(node => node.id === reviewer.id), reviewer);
+
+  // A run with no declared phases has the same worker IDs, directly under the run.
+  runs = [{ ...run, phases: [], unphasedCalls: [working, queued] }];
+  for (const scope of [origin.id, null]) {
+    const flat = children(await snapshot(scope), workflow.id);
+    assert.deepEqual(flat.map(node => node.id), [inspector.id, unphased.id]);
+  }
 
   runs = [];
   assert.deepEqual((await snapshot()).map(node => node.id), [origin.id]);

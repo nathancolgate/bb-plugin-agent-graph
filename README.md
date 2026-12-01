@@ -42,6 +42,11 @@ Agents → Project → Thread → Turn → Tool call
   report they handed back to the parent agent.
 - **BB Workflows** runs appear under their launching thread while queued or running.
   The sidebar graph and **All threads** show runs for each included thread.
+  Each phase shows completed calls over total calls. Failed and cancelled calls
+  count as completed. Empty phases show “not started”. Completed phases fold up,
+  and current, running, or failed phases open automatically. Click a phase header
+  or press Enter or Space to toggle it. Your choice persists as the graph refreshes.
+  Workers without a phase sit directly under the run.
   Select a worker to open its thread and inspect its tool calls. A worker awaiting
   a thread ID shows its status and becomes selectable when the ID arrives.
 - **Child threads**, such as threads spawned by another thread, sit under their
