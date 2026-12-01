@@ -2,6 +2,14 @@
 // graph.tsx). Keep this file free of server-only imports: the frontend
 // bundle includes it.
 
+import type { GraphNode } from "./server";
+
+export function cardAction(node: GraphNode, childCount: number, canOpenThread: boolean) {
+  if (node.bbWorkflowGroup && childCount > 0) return "toggle";
+  if (node.openThreadOnSelect && node.threadId && canOpenThread) return "open";
+  return "details";
+}
+
 /** Realtime channel the server publishes on when the graph may have changed. */
 export const GRAPH_CHANGED = "graph-changed";
 

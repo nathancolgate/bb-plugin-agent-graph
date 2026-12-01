@@ -26,7 +26,7 @@ import {
   UNFOLD_SUFFIX,
   type LaidOutNode,
 } from "./layout";
-import { readStorage, writeStorage } from "./shared";
+import { cardAction, readStorage, writeStorage } from "./shared";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -269,9 +269,10 @@ function NodeCard({
   const color = byType ? categoryColor(categoryOf(node)) : statusColor(node.status);
   const targetThreadId = node.threadId;
   const open = targetThreadId && onOpen ? () => onOpen(targetThreadId) : undefined;
-  const openOnSelect = node.openThreadOnSelect ? open : undefined;
-  const phaseHeader = node.kind === "phase" && childCount > 0;
-  const select = phaseHeader ? onToggle : openOnSelect ?? onSelect;
+  const action = cardAction(node, childCount, Boolean(onOpen));
+  const groupHeader = action === "toggle";
+  const openOnSelect = action === "open" ? open : undefined;
+  const select = groupHeader ? onToggle : openOnSelect ?? onSelect;
   const accessibleStatus = node.kind === "phase"
     ? `${node.sublabel}, ${STATUS_LABEL[node.status]}`
     : STATUS_LABEL[node.status];
@@ -288,11 +289,11 @@ function NodeCard({
       <div
         role="button"
         tabIndex={0}
-        aria-pressed={phaseHeader ? undefined : selected}
-        aria-expanded={phaseHeader ? !collapsed : undefined}
+        aria-pressed={groupHeader ? undefined : selected}
+        aria-expanded={groupHeader ? !collapsed : undefined}
         aria-label={`${KIND_LABEL[node.kind]}: ${node.label}, ${accessibleStatus}`}
         title={
-          phaseHeader
+          groupHeader
             ? `${collapsed ? "Expand" : "Collapse"} ${node.label}`
             : node.kind === "more"
               ? "Click to show"
@@ -352,7 +353,7 @@ function NodeCard({
             {node.sublabel ?? KIND_LABEL[node.kind]}
           </span>
         </span>
-        {phaseHeader ? (
+        {groupHeader ? (
           <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} className="size-4 shrink-0" />
         ) : childCount > 0 ? (
           <button

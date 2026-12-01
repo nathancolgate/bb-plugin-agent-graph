@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin, { type Graph, type GraphNode } from "../server.ts";
+import { cardAction } from "../shared.ts";
 
 test("both graph scopes follow active workflow calls while the origin is idle", async (t) => {
   const parent = makeThreadResponse({ id: "thr_parent", status: "idle", updatedAt: 900 });
@@ -92,6 +93,17 @@ test("both graph scopes follow active workflow calls while the origin is idle", 
   const overview = await snapshot(null);
   assert.equal(overview.find(node => node.id === origin.id)?.parentId, parent.id);
   assert.deepEqual(workflowNodes(overview), workflowNodes(first));
+  for (const nodes of [first, overview]) {
+    for (const node of workflowNodes(nodes)) {
+      const childCount = children(nodes, node.id).length;
+      if (node.kind === "agent") {
+        assert.equal(cardAction(node, childCount, true), node.threadId ? "open" : "details");
+      } else {
+        assert.equal(node.threadId, null, "run and phase headers have no chat destination");
+        assert.equal(cardAction(node, childCount, true), childCount ? "toggle" : "details");
+      }
+    }
+  }
   assert.deepEqual(lookups.sort(), [origin.id, parent.id].sort());
 
   working.status = "succeeded";
@@ -123,4 +135,56 @@ test("both graph scopes follow active workflow calls while the origin is idle", 
     throw new Error("Workflows disabled");
   });
   assert.deepEqual((await snapshot()).map(node => node.id), [origin.id]);
+});
+
+test("ordinary graph cards retain their hierarchy, details and thread targets in both scopes", async (t) => {
+  const thread = makeThreadResponse({ id: "thr_origin", status: "idle", updatedAt: Date.now() });
+  const timeline = [
+    { kind: "conversation", role: "user", text: "/openspec-loop" },
+    { kind: "turn", turnId: "t1", status: "completed", children: [
+      { kind: "work", id: "poll", workKind: "command", command: "bb workflows status" },
+      { kind: "work", id: "delegate", workKind: "delegation", description: "Inspect",
+        childRef: "thr_provider", output: "Inspection complete", childRows: [
+          { kind: "work", id: "read", workKind: "tool", toolName: "Read" },
+        ] },
+      { kind: "work", id: "flow", workKind: "workflow", workflowName: "Provider workflow",
+        workflow: { agents: [{ index: 0, attempt: 1, label: "Provider worker" }] } },
+    ] },
+    { kind: "conversation", role: "assistant", turnId: "t1", text: "Done" },
+  ];
+  const { bb, harness } = createFakePluginHost({ sdk: {
+    subscribe: () => () => {},
+    threads: {
+      get: () => thread, list: args => args?.parentThreadId ? [] : [thread],
+      timeline: () => ({ rows: timeline }),
+    },
+    projects: { list: () => [] },
+    plugins: { callRpc: () => ({ runs: [] }) },
+  } });
+  t.after(() => harness.dispose());
+  await plugin(bb);
+  for (const scope of [thread.id, null]) {
+    const { nodes } = await harness.callRpc("graph", { threadId: scope }) as Graph;
+    const project = "project:" + thread.projectId;
+    const turn = thread.id + ":turn:t1";
+    const delegate = thread.id + ":delegate";
+    const flow = thread.id + ":flow";
+    assert.deepEqual(nodes.map(n => [n.kind, n.id, n.parentId, n.threadId]), [
+      ...(scope ? [] : [["root", "root", null, null], ["project", project, "root", null]]),
+      ["thread", thread.id, scope ? null : project, thread.id],
+      ["turn", turn, thread.id, thread.id],
+      ["tool", thread.id + ":poll", turn, thread.id],
+      ["subagent", delegate, turn, thread.id],
+      ["tool", thread.id + ":read", delegate, thread.id],
+      ["workflow", flow, turn, thread.id],
+      ["agent", flow + ":agent:0:1", flow, thread.id],
+    ]);
+    for (const node of nodes) {
+      assert.equal(cardAction(node, nodes.filter(n => n.parentId === node.id).length, true), "details");
+    }
+    const turnNode = nodes.find(n => n.id === turn)!;
+    assert.deepEqual([turnNode.input, turnNode.output], ["/openspec-loop", "Done"]);
+    const subagent = nodes.find(n => n.id === delegate)!;
+    assert.deepEqual([subagent.output, subagent.meta.thread], ["Inspection complete", "thr_provider"]);
+  }
 });
