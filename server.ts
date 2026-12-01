@@ -722,32 +722,41 @@ export default async function plugin(bb: BbPluginApi) {
       for (const child of byParent.get(thread.id) ?? []) visit(child, depth + 1);
     };
     threads.forEach((thread) => visit(thread, 0));
-    const details = await mapLimited(ordered, 4, async (thread) => {
-      const [rows, activeRuns] = await Promise.all([
-        timelineRows(thread, turns),
-        focusedThreadId === null || thread.id === focusedThreadId
-          ? activeRunsForThread(thread.id)
-          : [],
-      ]);
-      return { rows, activeRuns };
-    });
-    const orderedIds = new Set(ordered.map((thread) => thread.id));
+    const runsByOrigin = focusedThreadId === null
+      ? overviewWorkflows(ordered.map(thread => thread.id))
+      : activeRunsForThread(focusedThreadId).then(runs => new Map(runs.length ? [[focusedThreadId, runs]] : []));
+    const timelines = await mapLimited(ordered, 4, thread => timelineRows(thread, turns));
+    const orderedIds = new Set(ordered.map(thread => thread.id));
     ordered.forEach((thread, index) => {
       const parentId =
         thread.parentThreadId && orderedIds.has(thread.parentThreadId)
           ? thread.parentThreadId
           : parentIdFor(thread);
       if (!builder.add(threadNode(thread, parentId))) return;
-      const { rows, activeRuns } = details[index]!;
-      for (const run of activeRuns) builder.addWorkflowRun(run, thread.id);
       builder.addTurns(
-        rows,
+        timelines[index]!,
         thread.id,
         thread.id,
         RUNNING_THREAD_STATUSES.has(thread.status),
         turns,
       );
     });
+
+    // Allocate ordinary nodes first, but keep runs immediately below their
+    // origin and ahead of its turns in the rendered graph and CLI.
+    const runs = await runsByOrigin;
+    if (!runs.size) return;
+    const ordinary = builder.nodes.slice();
+    const groups = new Map<string, GraphNode[]>();
+    for (const node of ordinary) {
+      if (node.kind !== "thread") continue;
+      const active = runs.get(node.id);
+      if (!active?.length) continue;
+      const start = builder.nodes.length;
+      for (const run of active) builder.addWorkflowRun(run, node.id);
+      groups.set(node.id, builder.nodes.slice(start));
+    }
+    builder.nodes = ordinary.flatMap(node => [node, ...(groups.get(node.id) ?? [])]);
   }
 
   async function allThreads(): Promise<ThreadDto[]> {
@@ -861,6 +870,53 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  // One background sweep serves overlapping overview requests. If its optional
+  // reads are slow, return the latest results and notify views when more arrive.
+  const OVERVIEW_WORKFLOW_BUDGET_MS = 150;
+  const overviewRuns = new Map<string, ActiveRun[]>();
+  let sweep: { ids: string[]; done: Promise<void>; late: boolean } | null = null;
+  let disposed = false;
+
+  async function overviewWorkflows(ids: string[]): Promise<Map<string, ActiveRun[]>> {
+    if (!ids.length) return new Map();
+    if (!sweep) {
+      for (const id of overviewRuns.keys()) {
+        if (!ids.includes(id)) overviewRuns.delete(id);
+      }
+      const batch = { ids: [...ids], done: Promise.resolve(), late: false };
+      sweep = batch;
+      batch.done = mapLimited(batch.ids, 4, async id => {
+        if (disposed) return;
+        const runs = await activeRunsForThread(id);
+        if (disposed) return;
+        const previous = overviewRuns.get(id);
+        if (runs.length) overviewRuns.set(id, runs);
+        else overviewRuns.delete(id);
+        if (batch.late && (previous || runs.length) &&
+            JSON.stringify(previous ?? []) !== JSON.stringify(runs)) {
+          scheduleChange(id);
+        }
+      }).then(() => { sweep = null; });
+    } else {
+      // Workers in mapLimited consume the growing list with the same concurrency cap.
+      for (const id of ids) if (!sweep.ids.includes(id)) sweep.ids.push(id);
+    }
+    const batch = sweep;
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        batch.late = true;
+        resolve();
+      }, OVERVIEW_WORKFLOW_BUDGET_MS);
+    });
+    try {
+      await Promise.race([batch.done, deadline]);
+      return new Map(overviewRuns);
+    } finally {
+      clearTimeout(timer!);
+    }
+  }
+
   async function buildThread(threadId: string): Promise<Graph> {
     const builder = new GraphBuilder();
     const root = (await bb.sdk.threads.get({ threadId })) as unknown as ThreadDto;
@@ -902,18 +958,31 @@ export default async function plugin(bb: BbPluginApi) {
   // Every open window asks for the graph on the same realtime signal, so
   // share one in-flight build per scope and reuse it for a moment after.
   const BUILD_MEMO_MS = 750;
-  const buildCache = new Map<string, { at: number; promise: Promise<Graph> }>();
+  type Build = { completedAt: number | null; promise: Promise<Graph> };
+  const buildCache = new Map<string, Build>();
   function graphFor(threadId: string | null): Promise<Graph> {
     const key = threadId ?? "*";
     const cached = buildCache.get(key);
-    if (cached && Date.now() - cached.at < BUILD_MEMO_MS) return cached.promise;
-    const promise = threadId === null ? buildOverview() : buildThread(threadId);
-    buildCache.set(key, { at: Date.now(), promise });
-    promise.catch(() => buildCache.delete(key));
-    if (buildCache.size > 50) {
-      const oldest = buildCache.keys().next().value;
-      if (oldest !== undefined) buildCache.delete(oldest);
+    if (cached && (cached.completedAt === null || Date.now() - cached.completedAt < BUILD_MEMO_MS)) {
+      return cached.promise;
     }
+    const promise = threadId === null ? buildOverview() : buildThread(threadId);
+    const entry: Build = { completedAt: null, promise };
+    buildCache.set(key, entry);
+    promise.then(
+      () => {
+        entry.completedAt = Date.now();
+        if (buildCache.size > 50) {
+          for (const [id, build] of buildCache) {
+            if (build.completedAt !== null) {
+              buildCache.delete(id);
+              break;
+            }
+          }
+        }
+      },
+      () => { if (buildCache.get(key) === entry) buildCache.delete(key); },
+    );
     return promise;
   }
 
@@ -926,6 +995,18 @@ export default async function plugin(bb: BbPluginApi) {
   // structural changes the graph draws.
   const pending = new Set<string>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleChange(threadId?: string) {
+    if (threadId) pending.add(threadId);
+    flushTimer ??= setTimeout(() => {
+      flushTimer = null;
+      // A graph built between the initial event and this coalesced notice
+      // can predate the Workflows write that attaches the worker.
+      buildCache.clear();
+      const threadIds = [...pending];
+      pending.clear();
+      bb.realtime.publish(GRAPH_CHANGED, { threadIds } satisfies GraphChangedPayload);
+    }, 600);
+  }
   const unsubscribe = bb.sdk.subscribe({
     event: "thread:changed",
     callback: (event) => {
@@ -940,17 +1021,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (event.id) {
         timelineCache.delete(event.id);
         buildCache.clear();
-        pending.add(event.id);
       }
-      flushTimer ??= setTimeout(() => {
-        flushTimer = null;
-        const threadIds = [...pending];
-        pending.clear();
-        bb.realtime.publish(GRAPH_CHANGED, { threadIds } satisfies GraphChangedPayload);
-      }, 600);
+      scheduleChange(event.id);
     },
   });
   bb.onDispose(() => {
+    disposed = true;
     unsubscribe();
     if (flushTimer !== null) clearTimeout(flushTimer);
   });
