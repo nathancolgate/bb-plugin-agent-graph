@@ -396,13 +396,13 @@ function Edges({ layout, width, height }: { layout: ReturnType<typeof layoutGrap
         const x2 = edge.to.x;
         const y2 = edge.to.y + NODE_HEIGHT / 2;
         const mid = (x1 + x2) / 2;
-        const live = isActive(edge.to.node.status);
+        const live = edge.activeStatus !== null;
         return (
           <path
             key={edge.id}
             d={`M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`}
             fill="none"
-            stroke={live ? statusColor(edge.to.node.status) : "currentColor"}
+            stroke={edge.activeStatus ? statusColor(edge.activeStatus) : "currentColor"}
             strokeOpacity={live ? 0.9 : 0.18}
             strokeWidth={live ? 1.75 : 1.25}
             className={cn(live && "ag-edge-live")}

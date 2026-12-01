@@ -90,3 +90,51 @@ test("phase defaults follow activity and explicit choices survive refreshed node
   assert.equal(visible("running", overrides), false);
   assert.equal(visible("error", overrides), false);
 });
+
+test("live connectors follow each active branch to its visible root", () => {
+  function graph(originRunning: boolean) {
+    return [
+      node("root", null, { kind: "root", status: "running" }),
+      node("project", "root", { kind: "project", status: originRunning ? "running" : "idle" }),
+      node("origin", "project", { kind: "thread", status: originRunning ? "running" : "idle" }),
+      node("turn", "origin", { kind: "turn", status: originRunning ? "running" : "done" }),
+      node("tool", "turn"),
+      node("run", "origin", { kind: "workflow", status: "running" }),
+      node("review", "run", { kind: "phase" }),
+      node("apply", "run", { kind: "phase", status: "running" }),
+      node("worker", "apply", { kind: "agent", status: "running" }),
+    ];
+  }
+  function liveEdges(nodes: GraphNode[], overrides = new Map<string, boolean>()) {
+    return layoutGraph(nodes, overrides).edges
+      .filter(edge => edge.activeStatus === "running").map(edge => edge.id).sort();
+  }
+
+  const workflowPath = ["root->project", "project->origin", "origin->run", "run->apply", "apply->worker"];
+  const idleOrigin = graph(false);
+  assert.deepEqual(liveEdges(idleOrigin), [...workflowPath].sort());
+  assert.deepEqual(liveEdges(graph(true)), [...workflowPath, "origin->turn"].sort());
+  assert.deepEqual(liveEdges(idleOrigin.slice(2)), workflowPath.slice(2).sort());
+  assert.deepEqual(liveEdges(idleOrigin, new Map([["origin", true]])), workflowPath.slice(0, 2).sort());
+  assert.equal(idleOrigin.find(n => n.id === "origin")?.status, "idle");
+
+  // A finished workflow disappears on refresh. Activity on the root itself
+  // must never light an unrelated project, origin or completed turn below it.
+  assert.deepEqual(liveEdges(idleOrigin.slice(0, 5)), []);
+});
+
+test("shared connectors inherit a consistent color while active cards keep their own", () => {
+  const nodes = [
+    node("project", null), node("idle", "project", { status: "idle" }),
+    node("queued", "idle", { status: "queued" }),
+    node("waiting", "idle", { status: "waiting" }),
+    node("running", "waiting", { status: "running" }),
+  ];
+  for (const snapshot of [nodes, [...nodes].reverse()]) {
+    const { edges } = layoutGraph(snapshot, new Map([["waiting", true]]));
+    const status = (id: string) => edges.find(edge => edge.to.node.id === id)?.activeStatus;
+    assert.equal(status("idle"), "running");
+    assert.equal(status("waiting"), "waiting");
+    assert.equal(status("queued"), "queued");
+  }
+});
