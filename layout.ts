@@ -22,6 +22,7 @@ export interface Edge {
   id: string;
   from: LaidOutNode;
   to: LaidOutNode;
+  activeStatus: NodeStatus | null;
 }
 
 export interface Layout {
@@ -40,6 +41,27 @@ const ACTIVE: ReadonlySet<NodeStatus> = new Set(["running", "waiting", "queued"]
 
 export function isActive(status: NodeStatus): boolean {
   return ACTIVE.has(status);
+}
+
+/**
+ * Connector color entering each active branch, including collapsed descendants.
+ * An active card keeps its own color. Otherwise running, waiting, then queued
+ * take precedence where several descendant paths meet.
+ */
+function activePathStatuses(nodes: GraphNode[]): Map<string, NodeStatus> {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const paths = new Map<string, NodeStatus>();
+  for (const status of ACTIVE) {
+    for (const node of nodes) {
+      if (node.status !== status) continue;
+      let current: GraphNode | undefined = node;
+      while (current && !paths.has(current.id)) {
+        paths.set(current.id, isActive(current.status) ? current.status : status);
+        current = current.parentId === null ? undefined : byId.get(current.parentId);
+      }
+    }
+  }
+  return paths;
 }
 
 /** Map of parent id → children, in input order. */
@@ -67,7 +89,9 @@ export function defaultCollapsed(
   siblings: GraphNode[],
   childCount: number,
 ): boolean {
-  if (childCount === 0 || isActive(node.status)) return false;
+  if (childCount === 0) return false;
+  if (node.kind === "phase") return node.status !== "running" && node.status !== "error";
+  if (isActive(node.status)) return false;
   if (node.kind === "turn") {
     const turns = siblings.filter((sibling) => sibling.kind === "turn");
     return turns.at(-1)?.id !== node.id;
@@ -117,6 +141,7 @@ export function layoutGraph(
   overrides: ReadonlyMap<string, boolean>,
 ): Layout {
   const index = childrenIndex(nodes);
+  const activePaths = activePathStatuses(nodes);
   const laid: LaidOutNode[] = [];
   const edges: Edge[] = [];
   let cursorY = 0;
@@ -158,7 +183,12 @@ export function layoutGraph(
     const last = placed[placed.length - 1]!;
     entry.y = (first.y + last.y) / 2;
     for (const child of placed) {
-      edges.push({ id: `${node.id}->${child.node.id}`, from: entry, to: child });
+      edges.push({
+        id: `${node.id}->${child.node.id}`,
+        from: entry,
+        to: child,
+        activeStatus: activePaths.get(child.node.id) ?? null,
+      });
     }
     return entry;
   };
@@ -179,15 +209,6 @@ export function layoutGraph(
 
 /** Keep only active nodes and the chain of ancestors leading to them. */
 export function filterActive(nodes: GraphNode[]): GraphNode[] {
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  const keep = new Set<string>();
-  for (const node of nodes) {
-    if (!isActive(node.status)) continue;
-    let current: GraphNode | undefined = node;
-    while (current && !keep.has(current.id)) {
-      keep.add(current.id);
-      current = current.parentId ? byId.get(current.parentId) : undefined;
-    }
-  }
-  return nodes.filter((node) => keep.has(node.id));
+  const paths = activePathStatuses(nodes);
+  return nodes.filter(node => paths.has(node.id));
 }

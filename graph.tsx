@@ -26,7 +26,7 @@ import {
   UNFOLD_SUFFIX,
   type LaidOutNode,
 } from "./layout";
-import { readStorage, writeStorage } from "./shared";
+import { cardAction, readStorage, writeStorage } from "./shared";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -57,6 +57,7 @@ const KIND_ICON: Record<NodeKind, IconName> = {
   tool: "ToolCase",
   subagent: "Bot",
   workflow: "Workflow",
+  phase: "Folder",
   agent: "Bot",
   more: "MoreHorizontal",
 };
@@ -68,6 +69,7 @@ const KIND_LABEL: Record<NodeKind, string> = {
   tool: "Tool call",
   subagent: "Subagent",
   workflow: "Workflow",
+  phase: "Phase",
   agent: "Workflow agent",
   more: "Hidden",
 };
@@ -119,6 +121,8 @@ const WEB_TOOLS = new Set(["WebFetch", "WebSearch"]);
 
 function categoryOf(node: GraphNode): Category {
   switch (node.kind) {
+    case "phase":
+      return "workflow";
     case "project":
     case "thread":
     case "turn":
@@ -257,12 +261,21 @@ function NodeCard({
   selected: boolean;
   onSelect: () => void;
   onToggle: () => void;
-  onOpen: (() => void) | null;
+  onOpen: ((threadId: string) => void) | null;
   colorMode: ColorMode;
 }) {
   const { node, childCount, collapsed, hidden } = item;
   const byType = colorMode === "type" && node.kind !== "root" && node.kind !== "more";
   const color = byType ? categoryColor(categoryOf(node)) : statusColor(node.status);
+  const targetThreadId = node.threadId;
+  const open = targetThreadId && onOpen ? () => onOpen(targetThreadId) : undefined;
+  const action = cardAction(node, childCount, Boolean(onOpen));
+  const groupHeader = action === "toggle";
+  const openOnSelect = action === "open" ? open : undefined;
+  const select = groupHeader ? onToggle : openOnSelect ?? onSelect;
+  const accessibleStatus = node.kind === "phase"
+    ? `${node.sublabel}, ${STATUS_LABEL[node.status]}`
+    : STATUS_LABEL[node.status];
   const hiddenActive = (hidden.running ?? 0) + (hidden.waiting ?? 0);
   return (
     <div
@@ -276,20 +289,25 @@ function NodeCard({
       <div
         role="button"
         tabIndex={0}
-        aria-pressed={selected}
-        aria-label={`${KIND_LABEL[node.kind]}: ${node.label}, ${STATUS_LABEL[node.status]}`}
+        aria-pressed={groupHeader ? undefined : selected}
+        aria-expanded={groupHeader ? !collapsed : undefined}
+        aria-label={`${KIND_LABEL[node.kind]}: ${node.label}, ${accessibleStatus}`}
         title={
-          node.kind === "more"
-            ? "Click to show"
-            : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${onOpen ? " · double-click to open chat" : ""}`
+          groupHeader
+            ? `${collapsed ? "Expand" : "Collapse"} ${node.label}`
+            : node.kind === "more"
+              ? "Click to show"
+              : openOnSelect
+                ? `Open worker thread · ${node.label}`
+                : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${open ? " · double-click to open chat" : ""}`
         }
         onPointerDown={(event) => event.stopPropagation()}
-        onClick={onSelect}
-        onDoubleClick={onOpen ?? undefined}
+        onClick={select}
+        onDoubleClick={openOnSelect ? undefined : open}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            onSelect();
+            select();
           }
         }}
         className={cn(
@@ -335,7 +353,9 @@ function NodeCard({
             {node.sublabel ?? KIND_LABEL[node.kind]}
           </span>
         </span>
-        {childCount > 0 ? (
+        {groupHeader ? (
+          <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} className="size-4 shrink-0" />
+        ) : childCount > 0 ? (
           <button
             type="button"
             onPointerDown={(event) => event.stopPropagation()}
@@ -377,13 +397,13 @@ function Edges({ layout, width, height }: { layout: ReturnType<typeof layoutGrap
         const x2 = edge.to.x;
         const y2 = edge.to.y + NODE_HEIGHT / 2;
         const mid = (x1 + x2) / 2;
-        const live = isActive(edge.to.node.status);
+        const live = edge.activeStatus !== null;
         return (
           <path
             key={edge.id}
             d={`M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`}
             fill="none"
-            stroke={live ? statusColor(edge.to.node.status) : "currentColor"}
+            stroke={edge.activeStatus ? statusColor(edge.activeStatus) : "currentColor"}
             strokeOpacity={live ? 0.9 : 0.18}
             strokeWidth={live ? 1.75 : 1.25}
             className={cn(live && "ag-edge-live")}
@@ -903,11 +923,7 @@ export function AgentGraphView({
                   }
                 }}
                 onToggle={() => toggle(item)}
-                onOpen={
-                  item.node.threadId && (onOpenBeside ?? onOpenThread)
-                    ? () => (onOpenBeside ?? onOpenThread)!(item.node.threadId!)
-                    : null
-                }
+                onOpen={item.node.openThreadOnSelect ? onOpenThread : onOpenBeside ?? onOpenThread}
               />
             ))}
           </div>

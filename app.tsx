@@ -20,6 +20,7 @@ import type { Graph, rpcContract } from "./server";
 import { AgentGraphView } from "./graph";
 import {
   GRAPH_CHANGED,
+  graphIncludesChange,
   readStorage,
   writeStorage,
   type GraphChangedPayload,
@@ -95,21 +96,25 @@ function useGraph(threadId: string | null) {
     refetchRef.current = refetch;
     refetch();
 
-    // A slow heartbeat keeps durations and missed events honest, but only
-    // while someone can see it.
-    const timer = setInterval(() => {
-      if (!document.hidden) refetch();
-    }, 15_000);
     const onVisible = () => {
       if (!document.hidden) refetch();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
-      clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [rpc, threadId]);
+
+  // Workflows can finish without a thread event. Poll a visible active run
+  // more often, and restart the interval when a realtime refresh succeeds.
+  const hasActiveRun = graph?.nodes.some(node => node.bbWorkflowGroup && node.kind === "workflow");
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden) refetchRef.current();
+    }, hasActiveRun ? 2_000 : 15_000);
+    return () => clearInterval(timer);
+  }, [graph, hasActiveRun, threadId]);
 
   useRealtime(GRAPH_CHANGED, (payload: unknown) => {
     if (document.hidden) return;
@@ -117,8 +122,7 @@ function useGraph(threadId: string | null) {
     if (threadId !== null && current !== null) {
       // A single-thread graph only cares about threads it shows.
       const changed = (payload as Partial<GraphChangedPayload> | null)?.threadIds;
-      const known = new Set(current.nodes.map((node) => node.threadId));
-      if (changed && changed.length > 0 && !changed.some((id) => known.has(id))) return;
+      if (!graphIncludesChange(current, changed)) return;
     }
     refetchRef.current();
   });
