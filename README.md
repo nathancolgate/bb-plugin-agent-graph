@@ -40,9 +40,10 @@ Agents → Project → Thread → Turn → Tool call
   "Automatic turn".
 - **Subagents** show their own tool calls nested inside. Their details show the
   report they handed back to the parent agent.
-- **BB Workflows** runs appear under their launching thread in **This thread**
-  while queued or running. Select a worker to open its thread and inspect its
-  tool calls. Workers awaiting a thread ID show their status until they can open.
+- **BB Workflows** runs appear under their launching thread while queued or running.
+  The sidebar graph and **All threads** show runs for each included thread.
+  Select a worker to open its thread and inspect its tool calls. A worker awaiting
+  a thread ID shows its status and becomes selectable when the ID arrives.
 - **Child threads**, such as threads spawned by another thread, sit under their
   parent.
 

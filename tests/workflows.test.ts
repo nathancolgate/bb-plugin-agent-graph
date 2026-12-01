@@ -3,8 +3,10 @@ import { test } from "node:test";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin, { type Graph } from "../server.ts";
 
-test("the single-thread graph follows active workflow calls while the origin is idle", async (t) => {
-  const origin = makeThreadResponse({ id: "thr_origin", status: "idle" });
+test("both graph scopes follow active workflow calls while the origin is idle", async (t) => {
+  const parent = makeThreadResponse({ id: "thr_parent", status: "idle", updatedAt: 900 });
+  const origin = { ...parent, id: "thr_origin", parentThreadId: parent.id };
+  const old = { ...parent, id: "thr_old", updatedAt: -24 * 3_600_000 };
   const queued = {
     id: "call_2", label: "Review", status: "queued", childThreadId: null as string | null,
     startedAt: null, finishedAt: null,
@@ -19,17 +21,23 @@ test("the single-thread graph follows active workflow calls while the origin is 
     phases: [{ title: "Inspect", calls: [working] }], unphasedCalls: [queued],
   };
   let runs = [run];
+  const lookups: string[] = [];
   const { bb, harness } = createFakePluginHost({
     sdk: {
       subscribe: () => () => {},
-      threads: { get: () => origin, list: () => [], timeline: () => ({ rows: [] }) },
+      threads: {
+        get: () => origin,
+        list: (args) => args?.parentThreadId ? [] : [parent, origin, old],
+        timeline: () => ({ rows: [] }),
+      },
       projects: { list: () => [] },
       plugins: {
         callRpc: ({ pluginId, method, input, outputSchema }) => {
           assert.equal(pluginId, "workflows");
           assert.equal(method, "workflowActiveRuns");
-          assert.deepEqual(input, { threadId: origin.id });
-          return outputSchema.parse({ runs });
+          const { threadId } = input as { threadId: string };
+          lookups.push(threadId);
+          return outputSchema.parse({ runs: threadId === origin.id ? runs : [] });
         },
       },
     },
@@ -42,8 +50,6 @@ test("the single-thread graph follows active workflow calls while the origin is 
     const graph = await harness.callRpc("graph", { threadId }) as Graph;
     return graph.nodes;
   }
-  await snapshot(null);
-  assert.equal(harness.sdk.callsTo("plugins.callRpc").length, 0);
 
   const first = await snapshot();
   const workflow = first.find(node => node.kind === "workflow");
@@ -59,6 +65,15 @@ test("the single-thread graph follows active workflow calls while the origin is 
   assert.equal(calls[0]!.openThreadOnSelect, true);
   assert.equal(calls[1]!.openThreadOnSelect, false);
 
+  lookups.length = 0;
+  const overview = await snapshot(null);
+  assert.equal(overview.find(node => node.id === origin.id)?.parentId, parent.id);
+  assert.deepEqual(
+    overview.filter(node => node.kind === "workflow" || node.kind === "agent"),
+    [workflow, ...calls],
+  );
+  assert.deepEqual(lookups.sort(), [origin.id, parent.id].sort());
+
   working.status = "succeeded";
   queued.status = "running";
   queued.childThreadId = "thr_reviewer";
@@ -69,8 +84,11 @@ test("the single-thread graph follows active workflow calls while the origin is 
   assert.equal(reviewer.threadId, "thr_reviewer");
   assert.equal(reviewer.openThreadOnSelect, true);
 
+  assert.deepEqual((await snapshot(null)).find(node => node.id === reviewer.id), reviewer);
+
   runs = [];
   assert.deepEqual((await snapshot()).map(node => node.id), [origin.id]);
+  assert.ok(!(await snapshot(null)).some(node => node.kind === "workflow" || node.kind === "agent"));
   harness.sdk.stub("plugins.callRpc", () => {
     throw new Error("Workflows disabled");
   });

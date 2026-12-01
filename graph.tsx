@@ -257,13 +257,15 @@ function NodeCard({
   selected: boolean;
   onSelect: () => void;
   onToggle: () => void;
-  onOpen: (() => void) | null;
+  onOpen: ((threadId: string) => void) | null;
   colorMode: ColorMode;
 }) {
   const { node, childCount, collapsed, hidden } = item;
   const byType = colorMode === "type" && node.kind !== "root" && node.kind !== "more";
   const color = byType ? categoryColor(categoryOf(node)) : statusColor(node.status);
-  const openOnSelect = node.openThreadOnSelect ? onOpen : null;
+  const targetThreadId = node.threadId;
+  const open = targetThreadId && onOpen ? () => onOpen(targetThreadId) : undefined;
+  const openOnSelect = node.openThreadOnSelect ? open : undefined;
   const select = openOnSelect ?? onSelect;
   const hiddenActive = (hidden.running ?? 0) + (hidden.waiting ?? 0);
   return (
@@ -285,11 +287,11 @@ function NodeCard({
             ? "Click to show"
             : openOnSelect
               ? `Open worker thread · ${node.label}`
-              : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${onOpen ? " · double-click to open chat" : ""}`
+              : `${node.label} — ${STATUS_LABEL[node.status]}\nClick for details${open ? " · double-click to open chat" : ""}`
         }
         onPointerDown={(event) => event.stopPropagation()}
         onClick={select}
-        onDoubleClick={openOnSelect ? undefined : onOpen ?? undefined}
+        onDoubleClick={openOnSelect ? undefined : open}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
@@ -907,11 +909,7 @@ export function AgentGraphView({
                   }
                 }}
                 onToggle={() => toggle(item)}
-                onOpen={
-                  item.node.threadId && (onOpenBeside ?? onOpenThread)
-                    ? () => (onOpenBeside ?? onOpenThread)!(item.node.threadId!)
-                    : null
-                }
+                onOpen={item.node.openThreadOnSelect ? onOpenThread : onOpenBeside ?? onOpenThread}
               />
             ))}
           </div>

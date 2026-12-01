@@ -673,7 +673,7 @@ export default async function plugin(bb: BbPluginApi) {
     byParent: Map<string, ThreadDto[]>,
     parentIdFor: (thread: ThreadDto) => string | null,
     turns: number,
-    activeRuns: ActiveRun[] = [],
+    focusedThreadId: string | null,
   ) {
     const ordered: ThreadDto[] = [];
     const visit = (thread: ThreadDto, depth: number) => {
@@ -682,9 +682,15 @@ export default async function plugin(bb: BbPluginApi) {
       for (const child of byParent.get(thread.id) ?? []) visit(child, depth + 1);
     };
     threads.forEach((thread) => visit(thread, 0));
-    const rows = await mapLimited(ordered, 4, (thread) =>
-      timelineRows(thread, turns),
-    );
+    const details = await mapLimited(ordered, 4, async (thread) => {
+      const [rows, activeRuns] = await Promise.all([
+        timelineRows(thread, turns),
+        focusedThreadId === null || thread.id === focusedThreadId
+          ? activeRunsForThread(thread.id)
+          : [],
+      ]);
+      return { rows, activeRuns };
+    });
     const orderedIds = new Set(ordered.map((thread) => thread.id));
     ordered.forEach((thread, index) => {
       const parentId =
@@ -692,11 +698,10 @@ export default async function plugin(bb: BbPluginApi) {
           ? thread.parentThreadId
           : parentIdFor(thread);
       if (!builder.add(threadNode(thread, parentId))) return;
-      if (parentId === null) {
-        for (const run of activeRuns) builder.addWorkflowRun(run, thread.id);
-      }
+      const { rows, activeRuns } = details[index]!;
+      for (const run of activeRuns) builder.addWorkflowRun(run, thread.id);
       builder.addTurns(
-        rows[index]!,
+        rows,
         thread.id,
         thread.id,
         RUNNING_THREAD_STATUSES.has(thread.status),
@@ -791,6 +796,7 @@ export default async function plugin(bb: BbPluginApi) {
       byParent,
       (thread) => `project:${thread.projectId}`,
       Math.max(0, config.overviewTurns),
+      null,
     );
     return {
       nodes: builder.nodes,
@@ -817,11 +823,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function buildThread(threadId: string): Promise<Graph> {
     const builder = new GraphBuilder();
-    const [thread, activeRuns] = await Promise.all([
-      bb.sdk.threads.get({ threadId }),
-      activeRunsForThread(threadId),
-    ]);
-    const root = thread as unknown as ThreadDto;
+    const root = (await bb.sdk.threads.get({ threadId })) as unknown as ThreadDto;
     const byParent = new Map<string, ThreadDto[]>();
     // Walk descendants breadth-first, a few levels deep.
     let frontier = [root.id];
@@ -848,7 +850,7 @@ export default async function plugin(bb: BbPluginApi) {
       byParent,
       () => null, // the focused thread is the root
       Math.max(1, config.threadTurns),
-      activeRuns,
+      threadId,
     );
     return {
       nodes: builder.nodes,
